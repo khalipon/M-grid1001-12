@@ -161,6 +161,16 @@ int g_m30_slow_handle = INVALID_HANDLE;
 // 統計データ
 SLStatisticsData g_statistics[16]; // 市場条件パターン別統計（2^4パターン）
 
+// インジケーター値キャッシュ
+struct IndicatorCache {
+    datetime last_tick_time;
+    double ma_value;
+    double rsi_value;
+    bool ma_valid;
+    bool rsi_valid;
+};
+IndicatorCache g_indicator_cache;
+
 //+------------------------------------------------------------------+
 //| 指定期間の最高値と最安値を取得する関数                          |
 //+------------------------------------------------------------------+
@@ -281,6 +291,13 @@ int OnInit()
       g_statistics[i].last_update = 0;
      }
    
+   // インジケーターキャッシュ初期化
+   g_indicator_cache.last_tick_time = 0;
+   g_indicator_cache.ma_value = 0.0;
+   g_indicator_cache.rsi_value = 0.0;
+   g_indicator_cache.ma_valid = false;
+   g_indicator_cache.rsi_valid = false;
+   
    Print("EA初期化完了: ", TimeToString(TimeCurrent()));
    Print("グリッド方向判定: ", direction_method == METHOD_MA ? "移動平均線ベース" : "RSIベース");
    if(direction_method == METHOD_MA)
@@ -338,7 +355,7 @@ void OnDeinit(const int reason)
   }
 
 //+------------------------------------------------------------------+
-//| 移動平均線の値を取得する関数                                     |
+//| 移動平均線の値を取得する関数（キャッシュ対応）                   |
 //+------------------------------------------------------------------+
 double getMAValue(int shift)
   {
@@ -346,6 +363,13 @@ double getMAValue(int shift)
      {
       Print("MAハンドルが無効です");
       return 0;
+     }
+   
+   // shift=0の場合はキャッシュを使用
+   datetime current_time = TimeCurrent();
+   if(shift == 0 && g_indicator_cache.ma_valid && g_indicator_cache.last_tick_time == current_time)
+     {
+      return g_indicator_cache.ma_value;
      }
      
    double buffer[1];
@@ -355,11 +379,19 @@ double getMAValue(int shift)
       return 0;
      }
    
+   // shift=0の場合はキャッシュを更新
+   if(shift == 0)
+     {
+      g_indicator_cache.ma_value = buffer[0];
+      g_indicator_cache.ma_valid = true;
+      g_indicator_cache.last_tick_time = current_time;
+     }
+   
    return buffer[0];
   }
 
 //+------------------------------------------------------------------+
-//| RSIの値を取得する関数                                           |
+//| RSIの値を取得する関数（キャッシュ対応）                         |
 //+------------------------------------------------------------------+
 double getRSIValue(int shift)
   {
@@ -368,12 +400,27 @@ double getRSIValue(int shift)
       Print("RSIハンドルが無効です");
       return 50;
      }
+   
+   // shift=0の場合はキャッシュを使用
+   datetime current_time = TimeCurrent();
+   if(shift == 0 && g_indicator_cache.rsi_valid && g_indicator_cache.last_tick_time == current_time)
+     {
+      return g_indicator_cache.rsi_value;
+     }
      
    double buffer[1];
    if(CopyBuffer(rsi_handle, 0, shift, 1, buffer) != 1)
      {
       Print("RSIデータの取得に失敗しました");
       return 50;
+     }
+   
+   // shift=0の場合はキャッシュを更新
+   if(shift == 0)
+     {
+      g_indicator_cache.rsi_value = buffer[0];
+      g_indicator_cache.rsi_valid = true;
+      g_indicator_cache.last_tick_time = current_time;
      }
    
    return buffer[0];
@@ -843,6 +890,10 @@ void OnTick()
       {
          CalculateGridPrices();
       }
+      
+      // インジケーターキャッシュを無効化
+      g_indicator_cache.ma_valid = false;
+      g_indicator_cache.rsi_valid = false;
       
       last_grid_update = current_bar_time;
    }
