@@ -73,40 +73,10 @@ input int filter_ma_period = 55;                                   // フィル�
 input double order_stop_threshold = 1.8;                           // MA乖離閾値（%）：超えたら発注停止
 
 //+------------------------------------------------------------------+
-//| エントリー方向判定設定                                           |
+//| ネットポジション管理設定（マーケットニュートラル戦略）               |
 //+------------------------------------------------------------------+
-input group "========== エントリー方向判定設定 =========="
-enum DIRECTION_METHOD {
-    METHOD_MA,     // MA判定：価格がMAより下ならロング、上ならショート
-    METHOD_RSI     // RSI判定：RSI低ければロング、高ければショート（推奨）
-};
-input DIRECTION_METHOD direction_method = METHOD_RSI;              // エントリー方向の判定方法
-
-input group "--- MA判定用パラメータ ---"
-input ENUM_TIMEFRAMES input_ma_timeframe = PERIOD_M20;              // MA判定用時間足
-input int input_ma_period = 35;                                    // MA期間
-input ENUM_MA_METHOD input_ma_method = MODE_SMA;                   // MA計算方法
-input ENUM_APPLIED_PRICE input_ma_price = PRICE_CLOSE;             // MA適用価格
-input double ma_neutral_distance = 130.0;                          // MA中立ゾーン幅（ポイント）
-
-//+------------------------------------------------------------------+
-//| RSI方向判定設定（シングルRSI））                                        |
-//+------------------------------------------------------------------+
-input group "========== RSI方向判定設定（シングルRSI） =========="
-input ENUM_TIMEFRAMES input_rsi_timeframe = PERIOD_H3;             // 長期RSI時間足（方向判定用）
-input int input_rsi_period = 16;                                   // 長期RSI期間
-input double rsi_oversold = 38.0;                                  // 売られすぎレベル（この値以下でロングバイアス）
-input double rsi_overbought = 82.0;                                // 買われすぎレベル（この値以上でショートバイアス）
-
-//+------------------------------------------------------------------+
-//| デュアルRSI追加フィルター（オプション）                              |
-//+------------------------------------------------------------------+
-input group "========== デュアルRSI追加フィルター（オプション） =========="
-input bool use_dual_rsi_filter = false;                            // デュアルRSIフィルター使用
-input ENUM_TIMEFRAMES input_short_rsi_timeframe = PERIOD_H1;       // 短期RSI時間足（エントリー許可用）
-input int input_short_rsi_period = 20;                             // 短期RSI期間
-input double short_rsi_oversold = 30.0;                            // 短期売られすぎレベル（ロングトリガー）
-input double short_rsi_overbought = 74.0;                          // 短期買われすぎレベル（ショートトリガー）
+input group "========== ネットポジション管理設定 =========="
+input bool enable_forced_balance = true;                           // 偏り超過時に反対方向注文を強制配置
 
 //+------------------------------------------------------------------+
 //| パフォーマンス最適化設定                                         |
@@ -161,17 +131,13 @@ datetime last_m1_bar_time = 0;
 datetime last_lightweight_tick = 0;
 datetime last_buffer_cleanup = 0;
 
-int main_ma_handle = INVALID_HANDLE;
-int rsi_handle = INVALID_HANDLE;
-int short_rsi_handle = INVALID_HANDLE;
 int atr_handle = INVALID_HANDLE;
 int ma_center_handle = INVALID_HANDLE;
 int filter_ma_handle = INVALID_HANDLE;
 
-static bool last_long_bias = true;
-static datetime last_direction_check = 0;
-
 bool order_stop_active = false;
+
+int g_max_net_position_imbalance = 0;
 
 //+------------------------------------------------------------------+
 //| 価格ベース閾値計算                                               |
@@ -211,28 +177,54 @@ double getATRValue(int shift)
    return buffer[0];
 }
 
-double getMAValue(int shift)
+//+------------------------------------------------------------------+
+//| ネットポジション計算                                             |
+//+------------------------------------------------------------------+
+int CalculateNetPosition()
 {
-   if(main_ma_handle == INVALID_HANDLE) return 0;
-   double buffer[1];
-   if(CopyBuffer(main_ma_handle, 0, shift, 1, buffer) != 1) return 0;
-   return buffer[0];
+   int long_count = 0;
+   int short_count = 0;
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket <= 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != MagicNumber) continue;
+      
+      ENUM_POSITION_TYPE pos_type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      if(pos_type == POSITION_TYPE_BUY)
+         long_count++;
+      else if(pos_type == POSITION_TYPE_SELL)
+         short_count++;
+   }
+   
+   return long_count - short_count;
 }
 
-double getRSIValue(int shift)
+//+------------------------------------------------------------------+
+//| 待機注文のネットポジション計算                                   |
+//+------------------------------------------------------------------+
+int CalculatePendingNetPosition()
 {
-   if(rsi_handle == INVALID_HANDLE) return 50;
-   double buffer[1];
-   if(CopyBuffer(rsi_handle, 0, shift, 1, buffer) != 1) return 50;
-   return buffer[0];
-}
-
-double getShortRSIValue(int shift)
-{
-   if(short_rsi_handle == INVALID_HANDLE) return 50;
-   double buffer[1];
-   if(CopyBuffer(short_rsi_handle, 0, shift, 1, buffer) != 1) return 50;
-   return buffer[0];
+   int buy_orders = 0;
+   int sell_orders = 0;
+   
+   for(int i = 0; i < OrdersTotal(); i++)
+   {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket <= 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+      if(OrderGetInteger(ORDER_MAGIC) != MagicNumber) continue;
+      
+      ENUM_ORDER_TYPE order_type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      if(order_type == ORDER_TYPE_BUY_LIMIT || order_type == ORDER_TYPE_BUY_STOP)
+         buy_orders++;
+      else if(order_type == ORDER_TYPE_SELL_LIMIT || order_type == ORDER_TYPE_SELL_STOP)
+         sell_orders++;
+   }
+   
+   return buy_orders - sell_orders;
 }
 
 //+------------------------------------------------------------------+
@@ -348,70 +340,68 @@ void CalculateGridPrices()
 }
 
 //+------------------------------------------------------------------+
-//| 方向判定・フィルター                                             |
+//| ネットポジションバランス管理                                     |
 //+------------------------------------------------------------------+
-bool CheckDualRSIEntryCondition()
+bool ShouldPlaceLongOrder(int current_net_position, int pending_net_position)
 {
-   if(!use_dual_rsi_filter) return true;
+   int total_net = current_net_position + pending_net_position;
    
-   double long_rsi = getRSIValue(0);
-   double short_rsi = getShortRSIValue(0);
+   // ネット偏りが限界を超えている場合、バランスを取る方向のみ許可
+   if(total_net >= g_max_net_position_imbalance)
+      return false;  // ロング過多、ショートのみ許可
    
-   if(long_rsi <= rsi_oversold && short_rsi < short_rsi_oversold) return true;
-   if(long_rsi >= rsi_overbought && short_rsi > short_rsi_overbought) return true;
+   if(total_net <= -g_max_net_position_imbalance)
+      return true;   // ショート過多、ロング優先
    
-   return false;
+   // 中立範囲内なら両方向OK
+   return true;
 }
 
-bool GetCurrentDirectionBias()
+bool ShouldPlaceShortOrder(int current_net_position, int pending_net_position)
 {
-   if(direction_method == METHOD_MA) {
+   int total_net = current_net_position + pending_net_position;
+   
+   // ネット偏りが限界を超えている場合、バランスを取る方向のみ許可
+   if(total_net <= -g_max_net_position_imbalance)
+      return false;  // ショート過多、ロングのみ許可
+   
+   if(total_net >= g_max_net_position_imbalance)
+      return true;   // ロング過多、ショート優先
+   
+   // 中立範囲内なら両方向OK
+   return true;
+}
+
+void PlaceBalancingOrders(int current_net_position, int pending_net_position)
+{
+   if(!enable_forced_balance) return;
+   
+   int total_net = current_net_position + pending_net_position;
+   
+   // 偏りが限界を超えた場合、反対方向の注文を強制配置
+   if(MathAbs(total_net) > g_max_net_position_imbalance)
+   {
       double current_price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      double ma_value = getMAValue(0);
-      double distance = current_price - ma_value;
-      double threshold = ma_neutral_distance * _Point;
       
-      if(distance < -threshold) return true;
-      else if(distance > threshold) return false;
-      else return last_long_bias;
-   }
-   else {
-      double rsi_value = getRSIValue(0);
-      
-      if(rsi_value <= rsi_oversold) return true;
-      else if(rsi_value >= rsi_overbought) return false;
-      else return last_long_bias;
-   }
-}
-
-void CheckDirectionBiasChange()
-{
-   if(TimeCurrent() - last_direction_check < 60) return;
-   
-   bool current_bias = GetCurrentDirectionBias();
-   
-   if(current_bias != last_long_bias) {
-      DeleteOppositeDirectionOrders(current_bias);
-      last_long_bias = current_bias;
-   }
-   
-   last_direction_check = TimeCurrent();
-}
-
-void DeleteOppositeDirectionOrders(bool keep_long_orders)
-{
-   for(int i = OrdersTotal() - 1; i >= 0; i--) {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket <= 0) continue;
-      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
-      if(OrderGetInteger(ORDER_MAGIC) != MagicNumber) continue;
-      
-      ENUM_ORDER_TYPE order_type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
-      bool is_buy_order = (order_type == ORDER_TYPE_BUY_LIMIT || 
-                          order_type == ORDER_TYPE_BUY_STOP);
-      
-      if((keep_long_orders && !is_buy_order) || (!keep_long_orders && is_buy_order)) {
-         order_delete(ticket);
+      if(total_net > g_max_net_position_imbalance)
+      {
+         // ロング過多 → ショート注文を強制配置
+         position_entry_with_sltp(ORDER_TYPE_SELL_LIMIT, current_price + 50 * _Point);
+         
+         if(!MQLInfoInteger(MQL_OPTIMIZATION))
+         {
+            Print("★バランス調整: ロング過多（+", total_net, "）のためショート注文を強制配置");
+         }
+      }
+      else if(total_net < -g_max_net_position_imbalance)
+      {
+         // ショート過多 → ロング注文を強制配置
+         position_entry_with_sltp(ORDER_TYPE_BUY_LIMIT, current_price - 50 * _Point);
+         
+         if(!MQLInfoInteger(MQL_OPTIMIZATION))
+         {
+            Print("★バランス調整: ショート過多（", total_net, "）のためロング注文を強制配置");
+         }
       }
    }
 }
@@ -424,8 +414,6 @@ void ProcessOptimizedGridOrders()
    if(use_order_stop_filter && order_stop_active)
       return;
    
-   if(!CheckDualRSIEntryCondition()) return;
-   
    int current_positions = 0;
    for(int i = 0; i < PositionsTotal(); i++) {
       ulong ticket = PositionGetTicket(i);
@@ -435,7 +423,6 @@ void ProcessOptimizedGridOrders()
       current_positions++;
    }
    
-   // フィルターA削除により、常にmax_total_positionsを使用
    if(current_positions >= max_total_positions) return;
    
    double current_price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
@@ -443,6 +430,10 @@ void ProcessOptimizedGridOrders()
    double range_buffer = GetPriceThreshold(current_price) * 2.5;
    if(current_price > upper_price + range_buffer || 
       current_price < lower_price - range_buffer) return;
+   
+   // ネットポジション計算
+   int current_net = CalculateNetPosition();
+   int pending_net = CalculatePendingNetPosition();
    
    int closest_grid = FindClosestGridLevel(current_price);
    int check_range = MathMin(2, effective_grid_count / 3);
@@ -459,8 +450,11 @@ void ProcessOptimizedGridOrders()
       if(!checkPositionLightweight(grid_price) || 
          !checkOrderLightweight(grid_price)) continue;
       
-      ma_reversal_order(grid_price);
+      market_neutral_grid_order(grid_price, current_net, pending_net);
    }
+   
+   // バランス調整注文
+   PlaceBalancingOrders(current_net, pending_net);
 }
 
 int FindClosestGridLevel(double current_price)
@@ -509,17 +503,41 @@ bool checkOrderLightweight(double price)
    return true;
 }
 
-void ma_reversal_order(double price)
+void market_neutral_grid_order(double price, int current_net, int pending_net)
 {
    double current_price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   bool long_bias = GetCurrentDirectionBias();
-
-   if(long_bias) {
+   
+   bool can_place_long = ShouldPlaceLongOrder(current_net, pending_net);
+   bool can_place_short = ShouldPlaceShortOrder(current_net, pending_net);
+   
+   // 中立範囲内なら両方向配置可能
+   if(can_place_long && can_place_short)
+   {
+      // 価格位置に応じて適切な注文タイプを選択
+      if(current_price < price)
+      {
+         // 現在価格より上のグリッド → BUY_STOP と SELL_LIMIT
+         position_entry_with_sltp(ORDER_TYPE_BUY_STOP, price);
+         position_entry_with_sltp(ORDER_TYPE_SELL_LIMIT, price);
+      }
+      else
+      {
+         // 現在価格より下のグリッド → BUY_LIMIT と SELL_STOP
+         position_entry_with_sltp(ORDER_TYPE_BUY_LIMIT, price);
+         position_entry_with_sltp(ORDER_TYPE_SELL_STOP, price);
+      }
+   }
+   // ロングのみ許可（ショート過多）
+   else if(can_place_long && !can_place_short)
+   {
       if(current_price < price)
          position_entry_with_sltp(ORDER_TYPE_BUY_STOP, price);
       else
          position_entry_with_sltp(ORDER_TYPE_BUY_LIMIT, price);
-   } else {
+   }
+   // ショートのみ許可（ロング過多）
+   else if(!can_place_long && can_place_short)
+   {
       if(current_price > price)
          position_entry_with_sltp(ORDER_TYPE_SELL_STOP, price);
       else
@@ -684,7 +702,7 @@ double OnTester_PhaseOne()
       return CoherenceCheckOnTester();
    }
    
-   // === シンプルDD極小化（デフォルト） ===
+   // === シンプルDD極小化（デフォルト・両建て対応版） ===
    double trades = TesterStatistics(STAT_TRADES);
    if(trades < 20) return 0;
    
@@ -703,17 +721,19 @@ double OnTester_PhaseOne()
    else if(max_dd < 15.0) dd_score = 500.0;
    else                   dd_score = 100.0;
    
-   // グリッド特有：取引の一貫性
+   // グリッド特有：取引の一貫性（両建て版は取引数が増えるため閾値調整）
    double consistency_score = 1.0;
-   if(trades > 30 && trades < 200) {
+   if(trades > 50 && trades < 400) {
       consistency_score = 1.2;
-   } else if(trades >= 200) {
+   } else if(trades >= 400) {
       consistency_score = 0.8;
+   } else if(trades < 30) {
+      consistency_score = 0.9;  // 取引数が少なすぎる場合も減点
    }
    
-   // 利益効率
+   // 利益効率（両建てはスプレッドコスト2倍なので調整）
    double profit_per_trade = profit / trades;
-   double efficiency_score = MathSqrt(MathAbs(profit_per_trade) / 10.0);
+   double efficiency_score = MathSqrt(MathAbs(profit_per_trade) / 8.0);  // 10.0から8.0に調整
    efficiency_score = MathMin(efficiency_score, 2.0);
    
    // 安定性
@@ -747,7 +767,7 @@ double OnTester_PhaseOne()
    return base_score * (0.55 + complexity_bonus) * profit_bonus;
 
 #else
-   // ========== 評価モジュールなし版（実運用・シンプルテスト用） ==========
+   // ========== 評価モジュールなし版（実運用・シンプルテスト用・両建て対応版） ==========
    
    double trades = TesterStatistics(STAT_TRADES);
    if(trades < 20) return 0;
@@ -768,14 +788,16 @@ double OnTester_PhaseOne()
    else                   dd_score = 100.0;
    
    double consistency_score = 1.0;
-   if(trades > 30 && trades < 200) {
+   if(trades > 50 && trades < 400) {
       consistency_score = 1.2;
-   } else if(trades >= 200) {
+   } else if(trades >= 400) {
       consistency_score = 0.8;
+   } else if(trades < 30) {
+      consistency_score = 0.9;
    }
    
    double profit_per_trade = profit / trades;
-   double efficiency_score = MathSqrt(MathAbs(profit_per_trade) / 10.0);
+   double efficiency_score = MathSqrt(MathAbs(profit_per_trade) / 8.0);
    efficiency_score = MathMin(efficiency_score, 2.0);
    
    double gross_profit = TesterStatistics(STAT_GROSS_PROFIT);
@@ -918,7 +940,10 @@ double OnTester()
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   Print("=== Grid EA v1.1 初期化 ===");
+   Print("=== ヘッジ型グリッドEA v2.0 初期化 ===");
+   
+   // 最大ネットポジション偏り計算（奇数なら切り捨て）
+   g_max_net_position_imbalance = (max_total_positions / 2);
    
 #ifdef USE_EVALUATION_MODULES
    if(UseHybridMode)
@@ -938,18 +963,6 @@ int OnInit()
    Print("評価: 実運用モード（評価モジュールなし）");
 #endif
    
-   main_ma_handle = iMA(_Symbol, input_ma_timeframe, input_ma_period, 
-                        0, input_ma_method, input_ma_price);
-   if(main_ma_handle == INVALID_HANDLE) return INIT_FAILED;
-   
-   rsi_handle = iRSI(_Symbol, input_rsi_timeframe, input_rsi_period, 
-                     input_ma_price);
-   if(rsi_handle == INVALID_HANDLE) return INIT_FAILED;
-   
-   short_rsi_handle = iRSI(_Symbol, input_short_rsi_timeframe, 
-                           input_short_rsi_period, input_ma_price);
-   if(short_rsi_handle == INVALID_HANDLE) return INIT_FAILED;
-   
    atr_handle = iATR(_Symbol, atr_timeframe, atr_period);
    if(atr_handle == INVALID_HANDLE) return INIT_FAILED;
    
@@ -962,9 +975,11 @@ int OnInit()
    
    if(range_method == METHOD_MA_ATR_BAND) {
       ma_center_handle = iMA(_Symbol, ma_center_timeframe, ma_center_period, 
-                             0, ma_center_method, ma_center_price);
+                             0, MODE_SMA, PRICE_CLOSE);
       if(ma_center_handle == INVALID_HANDLE) return INIT_FAILED;
    }
+   
+   ArrayResize(price_array, max_grid_count);
    
    if(!GetHighLowPrices()) return INIT_FAILED;
    CalculateGridPrices();
@@ -977,10 +992,8 @@ int OnInit()
    last_m1_bar_time = iTime(_Symbol, PERIOD_M1, 0);
    last_lightweight_tick = TimeCurrent();
    last_buffer_cleanup = TimeCurrent();
-   last_long_bias = GetCurrentDirectionBias();
-   last_direction_check = TimeCurrent();
    
-   Print("=== 初期化完了 ===");
+   Print("=== 初期化完了: グリッド数=", effective_grid_count, " 最大ネットポジション偏り=±", g_max_net_position_imbalance, " ===");
    
    return INIT_SUCCEEDED;
 }
@@ -999,9 +1012,6 @@ void OnDeinit(const int reason)
    }
 #endif
    
-   if(main_ma_handle != INVALID_HANDLE) IndicatorRelease(main_ma_handle);
-   if(rsi_handle != INVALID_HANDLE) IndicatorRelease(rsi_handle);
-   if(short_rsi_handle != INVALID_HANDLE) IndicatorRelease(short_rsi_handle);
    if(atr_handle != INVALID_HANDLE) IndicatorRelease(atr_handle);
    if(ma_center_handle != INVALID_HANDLE) IndicatorRelease(ma_center_handle);
    if(filter_ma_handle != INVALID_HANDLE) IndicatorRelease(filter_ma_handle);
@@ -1018,7 +1028,6 @@ void OnTick()
       last_m1_bar_time = current_m1_time;
       
       UpdateDeviationFilters();
-      CheckDirectionBiasChange();
       CheckAndUpdateGrid();
       PerformBufferCleanup();
    }
